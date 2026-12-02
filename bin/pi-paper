@@ -1,0 +1,845 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pymupdf>=1.25.0"]
+# ///
+"""Stage a paper from a local PDF, Zotero entry, or URL and launch Pi to summarize it."""
+
+from __future__ import annotations
+
+import datetime as dt
+import html
+import json
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import asdict, dataclass, field
+from html.parser import HTMLParser
+from pathlib import Path
+
+import pymupdf
+
+RESEARCH_DIR = Path(os.environ.get("PI_RESEARCH_DIR", "/Users/rcap/research")).expanduser()
+PAPERS_DIR = RESEARCH_DIR / "papers"
+ZOTERO_DIR = Path(os.environ.get("ZOTERO_DATA_DIR", "~/Zotero")).expanduser()
+USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) pi-paper/1.0"
+HTTP_TIMEOUT = 30
+
+ARXIV_ID_RE = re.compile(
+    r"^(?:arxiv:)?(\d{4}\.\d{4,5}(?:v\d+)?|[a-z-]+(?:\.[A-Z]{2})?/\d{7}(?:v\d+)?)$",
+    re.IGNORECASE,
+)
+ARXIV_URL_RE = re.compile(
+    r"^https?://(?:www\.)?arxiv\.org/(?:abs|pdf|html)/([^/?#]+?)(?:\.pdf)?(?:[?#].*)?$",
+    re.IGNORECASE,
+)
+OPENREVIEW_URL_RE = re.compile(
+    r"^https?://openreview\.net/(?:forum|pdf)\?([^#]+)$",
+    re.IGNORECASE,
+)
+ZOTERO_URI_RE = re.compile(
+    r"^zotero://(?:select|open-pdf)/(?:library|groups/\d+)/items/([A-Z0-9]{8})\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class PaperMetadata:
+    source_type: str  # "local_pdf" | "zotero" | "url"
+    title: str = ""
+    authors: list[str] = field(default_factory=list)
+    year: str = ""
+    venue: str = ""
+    doi: str = ""
+    url: str = ""
+    abstract: str = ""
+    zotero_key: str = ""
+    zotero_uri: str = ""
+    original_source: str = ""
+    staging_dir: str = ""
+    pdf_path: str = ""
+    extracted_text_path: str = ""
+    page_count: int = 0
+    extraction_notes: list[str] = field(default_factory=list)
+    staged_at: str = ""
+
+
+class _HTMLMetadataAndTextParser(HTMLParser):
+    """Extract citation meta tags, title, and readable body text from HTML."""
+
+    SKIP_TAGS = {"script", "style", "noscript", "svg", "nav", "footer"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.meta: dict[str, list[str]] = {}
+        self.page_title_parts: list[str] = []
+        self.text_parts: list[str] = []
+        self._in_title = False
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if tag in self.SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if tag == "title":
+            self._in_title = True
+        elif tag == "meta":
+            attr_map = {k.lower(): (v or "") for k, v in attrs}
+            name = (attr_map.get("name") or attr_map.get("property") or "").lower().strip()
+            content = attr_map.get("content", "").strip()
+            if name and content:
+                self.meta.setdefault(name, []).append(content)
+        elif tag in {"p", "div", "br", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "section", "article"}:
+            self.text_parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in self.SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif tag == "title":
+            self._in_title = False
+        elif tag in {"p", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article"}:
+            self.text_parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.page_title_parts.append(data)
+        if self._skip_depth == 0:
+            self.text_parts.append(data)
+
+    @property
+    def page_title(self) -> str:
+        return re.sub(r"\s+", " ", html.unescape("".join(self.page_title_parts))).strip()
+
+    @property
+    def clean_text(self) -> str:
+        raw = html.unescape("".join(self.text_parts))
+        lines = [re.sub(r"[ \t]+", " ", line).strip() for line in raw.splitlines()]
+        collapsed: list[str] = []
+        blank = False
+        for line in lines:
+            if not line:
+                if not blank and collapsed:
+                    collapsed.append("")
+                blank = True
+            else:
+                collapsed.append(line)
+                blank = False
+        return "\n".join(collapsed).strip()
+
+
+def normalize_search_text(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = text.lower()
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def extract_year(date_str: str) -> str:
+    m = re.search(r"\b(19\d{2}|20\d{2})\b", date_str or "")
+    return m.group(1) if m else ""
+
+
+def slugify(text: str, year: str = "", max_len: int = 72) -> str:
+    norm = normalize_search_text(text)
+    slug = norm.replace(" ", "-")
+    slug = re.sub(r"-{2,}", "-", slug).strip("-")
+    if not slug:
+        slug = "paper"
+    if year and not slug.startswith(f"{year}-"):
+        slug = f"{year}-{slug}"
+    if len(slug) > max_len:
+        slug = slug[:max_len].rstrip("-")
+    return slug
+
+
+def extract_pdf_text(pdf_path: Path, out_txt: Path) -> tuple[int, dict[str, str]]:
+    doc = pymupdf.open(str(pdf_path))
+    try:
+        page_count = len(doc)
+        pdf_meta = {k: (v or "").strip() for k, v in (doc.metadata or {}).items()}
+        chunks: list[str] = []
+        for idx, page in enumerate(doc, start=1):
+            text = page.get_text("text").strip()
+            chunks.append(f"=== Page {idx} / {page_count} ===\n\n{text}")
+        out_txt.write_text("\n\n".join(chunks) + "\n", encoding="utf-8")
+        return page_count, pdf_meta
+    finally:
+        doc.close()
+
+
+def ensure_symlink_or_copy(src: Path, dst: Path) -> None:
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    try:
+        dst.symlink_to(src.resolve())
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def http_fetch(url: str) -> tuple[bytes, str, str]:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+        content_type = resp.headers.get("Content-Type", "")
+        final_url = resp.geturl()
+        data = resp.read()
+        return data, content_type, final_url
+
+
+def is_pdf_bytes(data: bytes, content_type: str) -> bool:
+    return "application/pdf" in content_type.lower() or data[:5] == b"%PDF-"
+
+
+def _parse_html_metadata(raw_html: bytes, base_url: str) -> tuple[dict[str, str], list[str], str, str]:
+    decoded = raw_html.decode("utf-8", errors="replace")
+    parser = _HTMLMetadataAndTextParser()
+    parser.feed(decoded)
+    meta = parser.meta
+
+    info: dict[str, str] = {}
+    info["title"] = (
+        (meta.get("citation_title") or [""])[0]
+        or (meta.get("og:title") or [""])[0]
+        or parser.page_title
+    ).strip()
+    info["year"] = extract_year(
+        (meta.get("citation_publication_date") or [""])[0]
+        or (meta.get("citation_date") or [""])[0]
+        or (meta.get("citation_online_date") or [""])[0]
+    )
+    info["venue"] = (
+        (meta.get("citation_conference_title") or [""])[0]
+        or (meta.get("citation_journal_title") or [""])[0]
+        or (meta.get("citation_inbook_title") or [""])[0]
+    ).strip()
+    info["doi"] = (meta.get("citation_doi") or [""])[0].strip()
+    info["abstract"] = (
+        (meta.get("citation_abstract") or [""])[0]
+        or (meta.get("description") or [""])[0]
+        or (meta.get("og:description") or [""])[0]
+    ).strip()
+
+    pdf_url = (meta.get("citation_pdf_url") or [""])[0].strip()
+    if pdf_url:
+        pdf_url = urllib.parse.urljoin(base_url, pdf_url)
+
+    authors = [a.strip() for a in meta.get("citation_author", []) if a.strip()]
+    return info, authors, pdf_url, parser.clean_text
+
+
+def stage_local_file(file_path: Path) -> PaperMetadata:
+    resolved = file_path.expanduser().resolve()
+    meta = PaperMetadata(
+        source_type="local_pdf" if resolved.suffix.lower() == ".pdf" else "local_file",
+        title=resolved.stem,
+        original_source=str(resolved),
+        staged_at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+    )
+
+    if resolved.suffix.lower() == ".pdf":
+        # Peek at PDF metadata to get a nicer title/slug if present
+        pdf_title = ""
+        pdf_author = ""
+        try:
+            doc = pymupdf.open(str(resolved))
+            try:
+                raw_meta = doc.metadata or {}
+                pdf_title = (raw_meta.get("title") or "").strip()
+                pdf_author = (raw_meta.get("author") or "").strip()
+            finally:
+                doc.close()
+        except Exception as exc:
+            meta.extraction_notes.append(f"Failed to read PDF metadata: {exc}")
+
+        if pdf_title and len(pdf_title) > 3 and not pdf_title.lower().endswith(".pdf"):
+            meta.title = re.sub(r"\s+", " ", pdf_title).strip()
+        if pdf_author:
+            meta.authors = [a.strip() for a in re.split(r";|,(?=\s*[A-Z])", pdf_author) if a.strip()]
+
+        stage_dir = PAPERS_DIR / slugify(meta.title)
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        meta.staging_dir = str(stage_dir)
+
+        staged_pdf = stage_dir / "paper.pdf"
+        ensure_symlink_or_copy(resolved, staged_pdf)
+        meta.pdf_path = str(staged_pdf)
+
+        out_txt = stage_dir / "extracted.txt"
+        try:
+            page_count, _ = extract_pdf_text(resolved, out_txt)
+            meta.page_count = page_count
+            meta.extracted_text_path = str(out_txt)
+        except Exception as exc:
+            meta.extraction_notes.append(f"PDF text extraction failed: {exc}")
+    else:
+        stage_dir = PAPERS_DIR / slugify(meta.title)
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        meta.staging_dir = str(stage_dir)
+        out_txt = stage_dir / "extracted.txt"
+        shutil.copy2(resolved, out_txt)
+        meta.extracted_text_path = str(out_txt)
+
+    (Path(meta.staging_dir) / "metadata.json").write_text(
+        json.dumps(asdict(meta), indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return meta
+
+
+def _download_pdf_into(pdf_url: str, stage_dir: Path, meta: PaperMetadata) -> bool:
+    try:
+        data, ctype, _ = http_fetch(pdf_url)
+    except Exception as exc:
+        meta.extraction_notes.append(f"Could not download PDF from {pdf_url}: {exc}")
+        return False
+
+    if not is_pdf_bytes(data, ctype):
+        meta.extraction_notes.append(f"URL did not return a PDF ({ctype}): {pdf_url}")
+        return False
+
+    pdf_file = stage_dir / "paper.pdf"
+    pdf_file.write_bytes(data)
+    meta.pdf_path = str(pdf_file)
+
+    out_txt = stage_dir / "extracted.txt"
+    try:
+        page_count, pdf_meta = extract_pdf_text(pdf_file, out_txt)
+        meta.page_count = page_count
+        meta.extracted_text_path = str(out_txt)
+        if not meta.title and pdf_meta.get("title"):
+            meta.title = pdf_meta["title"]
+        if not meta.authors and pdf_meta.get("author"):
+            meta.authors = [a.strip() for a in pdf_meta["author"].split(";") if a.strip()]
+    except Exception as exc:
+        meta.extraction_notes.append(f"PDF text extraction failed: {exc}")
+    return True
+
+
+def stage_url(raw_input: str) -> PaperMetadata:
+    arxiv_bare = ARXIV_ID_RE.match(raw_input.strip())
+    if arxiv_bare:
+        url = f"https://arxiv.org/abs/{arxiv_bare.group(1)}"
+    else:
+        url = raw_input.strip()
+
+    meta = PaperMetadata(
+        source_type="url",
+        url=url,
+        original_source=raw_input.strip(),
+        staged_at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+    )
+
+    candidate_pdf_url = ""
+    landing_url = url
+
+    arxiv_m = ARXIV_URL_RE.match(url)
+    openreview_m = OPENREVIEW_URL_RE.match(url)
+    if arxiv_m:
+        arxiv_id = arxiv_m.group(1)
+        landing_url = f"https://arxiv.org/abs/{arxiv_id}"
+        candidate_pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
+        meta.url = landing_url
+        meta.title = f"arXiv {arxiv_id}"
+    elif openreview_m:
+        qs = urllib.parse.parse_qs(openreview_m.group(1))
+        paper_id = (qs.get("id") or [""])[0]
+        if paper_id:
+            landing_url = f"https://openreview.net/forum?id={paper_id}"
+            candidate_pdf_url = f"https://openreview.net/pdf?id={paper_id}"
+            meta.url = landing_url
+
+    html_bytes: bytes | None = None
+    html_clean_text = ""
+    direct_pdf_bytes: bytes | None = None
+
+    try:
+        data, ctype, final_url = http_fetch(landing_url)
+        if is_pdf_bytes(data, ctype):
+            direct_pdf_bytes = data
+        else:
+            html_bytes = data
+            info, authors, meta_pdf_url, html_clean_text = _parse_html_metadata(data, final_url)
+            if info.get("title"):
+                meta.title = info["title"]
+            if authors:
+                meta.authors = authors
+            if info.get("year"):
+                meta.year = info["year"]
+            if info.get("venue"):
+                meta.venue = info["venue"]
+            if info.get("doi"):
+                meta.doi = info["doi"]
+            if info.get("abstract"):
+                meta.abstract = info["abstract"]
+            if meta_pdf_url and not candidate_pdf_url:
+                candidate_pdf_url = meta_pdf_url
+    except Exception as exc:
+        meta.extraction_notes.append(f"Could not fetch {landing_url}: {exc}")
+
+    if not meta.title:
+        parsed = urllib.parse.urlparse(url)
+        meta.title = Path(parsed.path).stem or parsed.netloc or "paper"
+
+    stage_dir = PAPERS_DIR / slugify(meta.title, meta.year)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    meta.staging_dir = str(stage_dir)
+
+    pdf_ready = False
+    if direct_pdf_bytes is not None:
+        pdf_file = stage_dir / "paper.pdf"
+        pdf_file.write_bytes(direct_pdf_bytes)
+        meta.pdf_path = str(pdf_file)
+        out_txt = stage_dir / "extracted.txt"
+        try:
+            page_count, pdf_meta = extract_pdf_text(pdf_file, out_txt)
+            meta.page_count = page_count
+            meta.extracted_text_path = str(out_txt)
+            if pdf_meta.get("title") and meta.title in {Path(urllib.parse.urlparse(url).path).stem, "paper"}:
+                meta.title = pdf_meta["title"]
+            pdf_ready = True
+        except Exception as exc:
+            meta.extraction_notes.append(f"PDF text extraction failed: {exc}")
+    elif candidate_pdf_url:
+        pdf_ready = _download_pdf_into(candidate_pdf_url, stage_dir, meta)
+
+    if html_bytes is not None:
+        (stage_dir / "source.html").write_bytes(html_bytes)
+        if not pdf_ready and html_clean_text:
+            out_txt = stage_dir / "extracted.txt"
+            out_txt.write_text(html_clean_text + "\n", encoding="utf-8")
+            meta.extracted_text_path = str(out_txt)
+
+    (stage_dir / "metadata.json").write_text(
+        json.dumps(asdict(meta), indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return meta
+
+
+@dataclass
+class _ZoteroCandidate:
+    item_id: int
+    key: str
+    item_type: str
+    title: str
+    authors: list[str]
+    year: str
+    venue: str
+    doi: str
+    url: str
+    abstract: str
+    pdf_path: Path | None
+    attachment_name: str = ""
+
+
+def _resolve_zotero_attachment_path(att_key: str, raw_path: str | None) -> Path | None:
+    if not raw_path:
+        return None
+    if raw_path.startswith("storage:"):
+        fname = raw_path.removeprefix("storage:")
+        candidate = ZOTERO_DIR / "storage" / att_key / fname
+        if candidate.is_file():
+            return candidate
+        # Fallback: first PDF in that storage dir if filename encoding differed
+        storage_dir = ZOTERO_DIR / "storage" / att_key
+        if storage_dir.is_dir():
+            pdfs = sorted(storage_dir.glob("*.pdf"))
+            if pdfs:
+                return pdfs[0]
+        return None
+    p = Path(raw_path).expanduser()
+    return p if p.is_file() else None
+
+
+def _load_zotero_items() -> list[_ZoteroCandidate]:
+    db_src = ZOTERO_DIR / "zotero.sqlite"
+    if not db_src.is_file():
+        raise FileNotFoundError(f"Zotero database not found at {db_src}")
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="pi-paper-zotero-"))
+    try:
+        for name in ("zotero.sqlite", "zotero.sqlite-wal", "zotero.sqlite-shm"):
+            src = ZOTERO_DIR / name
+            if src.is_file():
+                shutil.copy2(src, tmp_dir / name)
+
+        conn = sqlite3.connect(str(tmp_dir / "zotero.sqlite"))
+        conn.row_factory = sqlite3.Row
+        try:
+            cur = conn.cursor()
+
+            # Load relevant fields per item
+            wanted_fields = (
+                "title",
+                "date",
+                "url",
+                "DOI",
+                "abstractNote",
+                "publicationTitle",
+                "proceedingsTitle",
+                "conferenceName",
+                "bookTitle",
+            )
+            placeholders = ",".join("?" for _ in wanted_fields)
+            fields_by_item: dict[int, dict[str, str]] = {}
+            for row in cur.execute(
+                f"""
+                SELECT id.itemID, f.fieldName, idv.value
+                FROM itemData id
+                JOIN fields f ON f.fieldID = id.fieldID
+                JOIN itemDataValues idv ON idv.valueID = id.valueID
+                WHERE f.fieldName IN ({placeholders})
+                """,
+                wanted_fields,
+            ):
+                fields_by_item.setdefault(row["itemID"], {})[row["fieldName"]] = row["value"]
+
+            # Load creators per item
+            creators_by_item: dict[int, list[str]] = {}
+            for row in cur.execute(
+                """
+                SELECT ic.itemID, c.firstName, c.lastName
+                FROM itemCreators ic
+                JOIN creators c ON c.creatorID = ic.creatorID
+                ORDER BY ic.itemID, ic.orderIndex
+                """
+            ):
+                first = (row["firstName"] or "").strip()
+                last = (row["lastName"] or "").strip()
+                name = f"{first} {last}".strip() if first else last
+                if name:
+                    creators_by_item.setdefault(row["itemID"], []).append(name)
+
+            # Load PDF attachments grouped by parentItemID, plus standalone attachments
+            pdfs_by_parent: dict[int, list[tuple[str, str]]] = {}
+            standalone_pdfs: dict[int, tuple[str, str]] = {}
+            for row in cur.execute(
+                """
+                SELECT ia.itemID, ia.parentItemID, i.key AS attKey, ia.contentType, ia.path
+                FROM itemAttachments ia
+                JOIN items i ON i.itemID = ia.itemID
+                WHERE ia.itemID NOT IN (SELECT itemID FROM deletedItems)
+                  AND (ia.contentType = 'application/pdf' OR lower(coalesce(ia.path, '')) LIKE '%.pdf')
+                """
+            ):
+                if row["parentItemID"] is not None:
+                    pdfs_by_parent.setdefault(row["parentItemID"], []).append(
+                        (row["attKey"], row["path"] or "")
+                    )
+                else:
+                    standalone_pdfs[row["itemID"]] = (row["attKey"], row["path"] or "")
+
+            candidates: list[_ZoteroCandidate] = []
+            for row in cur.execute(
+                """
+                SELECT i.itemID, i.key, it.typeName
+                FROM items i
+                JOIN itemTypes it ON it.itemTypeID = i.itemTypeID
+                WHERE i.itemID NOT IN (SELECT itemID FROM deletedItems)
+                  AND it.typeName NOT IN ('note', 'annotation')
+                """
+            ):
+                item_id = row["itemID"]
+                item_type = row["typeName"]
+                if item_type == "attachment" and item_id not in standalone_pdfs:
+                    continue
+
+                fmap = fields_by_item.get(item_id, {})
+                pdf_path: Path | None = None
+                att_name = ""
+
+                if item_type == "attachment":
+                    att_key, raw_path = standalone_pdfs[item_id]
+                    pdf_path = _resolve_zotero_attachment_path(att_key, raw_path)
+                    att_name = raw_path.removeprefix("storage:")
+                else:
+                    for att_key, raw_path in pdfs_by_parent.get(item_id, []):
+                        resolved = _resolve_zotero_attachment_path(att_key, raw_path)
+                        if resolved is not None:
+                            pdf_path = resolved
+                            att_name = raw_path.removeprefix("storage:")
+                            break
+
+                title = (fmap.get("title") or "").strip()
+                if not title and att_name:
+                    title = Path(att_name).stem
+                if not title:
+                    continue
+
+                venue = (
+                    fmap.get("conferenceName")
+                    or fmap.get("proceedingsTitle")
+                    or fmap.get("publicationTitle")
+                    or fmap.get("bookTitle")
+                    or ""
+                ).strip()
+
+                candidates.append(
+                    _ZoteroCandidate(
+                        item_id=item_id,
+                        key=row["key"],
+                        item_type=item_type,
+                        title=title,
+                        authors=creators_by_item.get(item_id, []),
+                        year=extract_year(fmap.get("date", "")),
+                        venue=venue,
+                        doi=(fmap.get("DOI") or "").strip(),
+                        url=(fmap.get("url") or "").strip(),
+                        abstract=(fmap.get("abstractNote") or "").strip(),
+                        pdf_path=pdf_path,
+                        attachment_name=att_name,
+                    )
+                )
+
+            return candidates
+        finally:
+            conn.close()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _select_zotero_candidate(query: str, items: list[_ZoteroCandidate]) -> _ZoteroCandidate:
+    # Direct zotero:// URI match
+    uri_m = ZOTERO_URI_RE.match(query.strip())
+    if uri_m:
+        key = uri_m.group(1).upper()
+        for item in items:
+            if item.key.upper() == key:
+                return item
+        raise SystemExit(f"No Zotero item found with key: {key}")
+
+    q_norm = normalize_search_text(query)
+    if not q_norm:
+        raise SystemExit("Empty Zotero search query.")
+    tokens = q_norm.split()
+
+    exact = [it for it in items if normalize_search_text(it.title) == q_norm]
+    if len(exact) == 1:
+        return exact[0]
+
+    matches = exact
+    if not matches:
+        matches = [it for it in items if q_norm in normalize_search_text(it.title)]
+    if not matches:
+        matches = [
+            it for it in items if all(tok in normalize_search_text(it.title) for tok in tokens)
+        ]
+    if not matches:
+        matches = [
+            it
+            for it in items
+            if all(
+                tok in normalize_search_text(f"{it.title} {' '.join(it.authors)} {it.attachment_name}")
+                for tok in tokens
+            )
+        ]
+
+    if not matches:
+        raise SystemExit(f"No matching Zotero entry found for: {query!r}")
+
+    # Prefer items with PDFs and newer years
+    matches.sort(key=lambda it: (it.pdf_path is not None, it.year, it.title), reverse=True)
+
+    if len(matches) == 1:
+        return matches[0]
+
+    if not sys.stdin.isatty():
+        print(
+            f"Multiple Zotero entries matched {query!r}; picking top match: {matches[0].title}",
+            file=sys.stderr,
+        )
+        return matches[0]
+
+    shown = matches[:15]
+    print(f"Found {len(matches)} Zotero matches for {query!r}:", file=sys.stderr)
+    for idx, it in enumerate(shown, start=1):
+        first_author = it.authors[0] if it.authors else "Unknown"
+        yr = it.year or "????"
+        badge = "[PDF]" if it.pdf_path else ("[URL]" if it.url else "[meta]")
+        print(f"  {idx:2d}. ({yr}) {it.title} — {first_author} {badge}", file=sys.stderr)
+
+    while True:
+        try:
+            choice = input("Select [1] (or 'q' to cancel): ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            raise SystemExit(130)
+        if choice == "q":
+            raise SystemExit(0)
+        if choice == "":
+            return shown[0]
+        if choice.isdigit() and 1 <= int(choice) <= len(shown):
+            return shown[int(choice) - 1]
+        print(f"Enter a number between 1 and {len(shown)}, or 'q'.", file=sys.stderr)
+
+
+def stage_zotero(query: str) -> PaperMetadata:
+    items = _load_zotero_items()
+    chosen = _select_zotero_candidate(query, items)
+
+    zotero_uri = f"zotero://select/library/items/{chosen.key}"
+    meta = PaperMetadata(
+        source_type="zotero",
+        title=chosen.title,
+        authors=chosen.authors,
+        year=chosen.year,
+        venue=chosen.venue,
+        doi=chosen.doi,
+        url=chosen.url,
+        abstract=chosen.abstract,
+        zotero_key=chosen.key,
+        zotero_uri=zotero_uri,
+        original_source=query,
+        staged_at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+    )
+
+    stage_dir = PAPERS_DIR / slugify(meta.title, meta.year)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    meta.staging_dir = str(stage_dir)
+
+    if chosen.pdf_path is not None:
+        staged_pdf = stage_dir / "paper.pdf"
+        ensure_symlink_or_copy(chosen.pdf_path, staged_pdf)
+        meta.pdf_path = str(staged_pdf)
+        out_txt = stage_dir / "extracted.txt"
+        try:
+            page_count, _ = extract_pdf_text(chosen.pdf_path, out_txt)
+            meta.page_count = page_count
+            meta.extracted_text_path = str(out_txt)
+        except Exception as exc:
+            meta.extraction_notes.append(f"PDF text extraction failed: {exc}")
+    else:
+        meta.extraction_notes.append("No local PDF attachment found in Zotero.")
+        if chosen.url:
+            arxiv_m = ARXIV_URL_RE.match(chosen.url)
+            if arxiv_m:
+                _download_pdf_into(f"https://arxiv.org/pdf/{arxiv_m.group(1)}.pdf", stage_dir, meta)
+            elif chosen.url.lower().endswith(".pdf"):
+                _download_pdf_into(chosen.url, stage_dir, meta)
+
+    (stage_dir / "metadata.json").write_text(
+        json.dumps(asdict(meta), indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return meta
+
+
+def build_prompt(meta: PaperMetadata) -> str:
+    lines = [
+        "/skill:paper-summarizer Summarize this paper and save the Obsidian note.",
+        "",
+        "## Staged Paper Source",
+        f"- **Source type:** {meta.source_type}",
+        f"- **Title:** {meta.title or '(unknown — infer from paper)'}",
+    ]
+    if meta.authors:
+        lines.append(f"- **Authors:** {', '.join(meta.authors)}")
+    if meta.year:
+        lines.append(f"- **Year:** {meta.year}")
+    if meta.venue:
+        lines.append(f"- **Venue:** {meta.venue}")
+    if meta.url:
+        lines.append(f"- **URL:** {meta.url}")
+    if meta.doi:
+        lines.append(f"- **DOI:** {meta.doi}")
+    if meta.zotero_uri:
+        lines.append(f"- **Zotero:** {meta.zotero_uri}")
+
+    lines.append(f"- **Staging folder:** `{meta.staging_dir}`")
+    lines.append(f"- **Metadata file:** `{Path(meta.staging_dir) / 'metadata.json'}`")
+    if meta.extracted_text_path:
+        page_info = f" ({meta.page_count} pages)" if meta.page_count else ""
+        lines.append(f"- **Extracted text:** `{meta.extracted_text_path}`{page_info}")
+    if meta.pdf_path:
+        lines.append(f"- **PDF:** `{meta.pdf_path}`")
+    if meta.extraction_notes:
+        lines.append(f"- **Notes:** {'; '.join(meta.extraction_notes)}")
+
+    lines.append("")
+    if meta.extracted_text_path:
+        lines.append(
+            "Read the extracted text directly from the staging folder (use offset/limit if long) to produce the summary, then save the note to Obsidian per the injected context instructions."
+        )
+    else:
+        lines.append(
+            "No local text could be pre-extracted; inspect metadata.json and fetch the paper from the URL/DOI or open-access sources, then save the note to Obsidian per the injected context instructions."
+        )
+
+    return "\n".join(lines)
+
+
+def parse_cli_args(argv: list[str]) -> tuple[str, bool, list[str]]:
+    if not argv or argv[0] in {"-h", "--help"}:
+        print(
+            "Usage:\n"
+            "  pi-paper <url | local.pdf | zotero title | zotero://...> [-- <extra pi args>]\n"
+            "  pi-paper --prepare-only <input>\n\n"
+            "Examples:\n"
+            '  pi-paper "Weights & Caches"\n'
+            "  pi-paper https://arxiv.org/abs/2401.12345\n"
+            "  pi-paper ~/Downloads/paper.pdf\n"
+            '  pi-paper "Weights & Caches" -- --model anthropic/claude-sonnet-4-5',
+            file=sys.stderr,
+        )
+        raise SystemExit(0 if argv else 2)
+
+    prepare_only = False
+    rest = list(argv)
+    if rest and rest[0] == "--prepare-only":
+        prepare_only = True
+        rest = rest[1:]
+
+    extra_pi_args: list[str] = []
+    if "--" in rest:
+        sep = rest.index("--")
+        extra_pi_args = rest[sep + 1 :]
+        rest = rest[:sep]
+
+    if not rest:
+        raise SystemExit("Error: missing paper URL, PDF path, or Zotero title.")
+
+    target = " ".join(rest).strip()
+    return target, prepare_only, extra_pi_args
+
+
+def main(argv: list[str]) -> int:
+    target, prepare_only, extra_pi_args = parse_cli_args(argv)
+    PAPERS_DIR.mkdir(parents=True, exist_ok=True)
+
+    candidate_path = Path(target).expanduser()
+    if candidate_path.is_file():
+        meta = stage_local_file(candidate_path)
+    elif ZOTERO_URI_RE.match(target):
+        meta = stage_zotero(target)
+    elif re.match(r"^https?://", target, re.IGNORECASE) or ARXIV_ID_RE.match(target):
+        meta = stage_url(target)
+    else:
+        meta = stage_zotero(target)
+
+    if prepare_only:
+        print(json.dumps(asdict(meta), indent=2, ensure_ascii=False))
+        return 0
+
+    prompt = build_prompt(meta)
+    short_title = (meta.title or "paper")[:60]
+    session_name = f"paper: {short_title}"
+
+    print(f"Staged paper in: {meta.staging_dir}", file=sys.stderr)
+    if meta.extracted_text_path:
+        pages = f" ({meta.page_count} pages)" if meta.page_count else ""
+        print(f"Extracted text ready: {meta.extracted_text_path}{pages}", file=sys.stderr)
+    print(f"Launching Pi in {RESEARCH_DIR}...", file=sys.stderr)
+
+    os.chdir(RESEARCH_DIR)
+    cmd = ["pi", "-n", session_name, *extra_pi_args, prompt]
+    os.execvp("pi", cmd)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
