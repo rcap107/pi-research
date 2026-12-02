@@ -1,0 +1,607 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Stage a website, OSS tool, or GitHub repository and launch Pi with tool-scout."""
+
+from __future__ import annotations
+
+import datetime as dt
+import html
+import json
+import os
+import re
+import sys
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import asdict, dataclass, field
+from html.parser import HTMLParser
+from pathlib import Path
+
+RESEARCH_DIR = Path(os.environ.get("PI_RESEARCH_DIR", "/Users/rcap/research")).expanduser()
+TOOLS_DIR = RESEARCH_DIR / "tools"
+USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) pi-tool/1.0"
+HTTP_TIMEOUT = 20
+READER_TIMEOUT = 30
+MAX_PAGE_CHARS = 30_000
+MAX_LLMS_TXT_BYTES = 200_000
+THIN_TEXT_THRESHOLD = 800
+
+GITHUB_REPO_RE = re.compile(
+    r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?(?:/.*)?$",
+    re.IGNORECASE,
+)
+GITHUB_NON_REPO_OWNERS = {
+    "features",
+    "pricing",
+    "enterprise",
+    "topics",
+    "explore",
+    "marketplace",
+    "about",
+    "orgs",
+    "login",
+    "signup",
+    "settings",
+    "notifications",
+    "sponsors",
+    "solutions",
+    "security",
+}
+
+SUBPAGE_PRIORITIES = [
+    ("pricing", ("pricing", "plans")),
+    ("docs", ("docs", "documentation", "guide", "quickstart", "reference")),
+    ("benchmark", ("benchmark", "eval", "evaluation", "performance")),
+    ("features", ("features", "product", "how-it-works", "architecture", "platform")),
+    ("about", ("about", "company", "manifesto", "vision")),
+]
+
+
+@dataclass
+class ToolMetadata:
+    source_type: str  # "website" | "github"
+    name: str = ""
+    url: str = ""
+    repo_url: str = ""
+    description: str = ""
+    license: str = ""
+    language: str = ""
+    stars: int | None = None
+    topics: list[str] = field(default_factory=list)
+    pushed_at: str = ""
+    top_level_files: list[str] = field(default_factory=list)
+    pages_staged: list[str] = field(default_factory=list)
+    llms_txt_url: str = ""
+    used_reader_fallback: bool = False
+    staging_dir: str = ""
+    extracted_text_path: str = ""
+    extraction_notes: list[str] = field(default_factory=list)
+    staged_at: str = ""
+
+
+class _PageParser(HTMLParser):
+    """Extract metadata, links, and readable text from HTML."""
+
+    SKIP_TAGS = {"script", "style", "noscript", "svg", "template"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.meta: dict[str, str] = {}
+        self.title_parts: list[str] = []
+        self.text_parts: list[str] = []
+        self.links: list[tuple[str, str]] = []
+        self._in_title = False
+        self._skip_depth = 0
+        self._current_href: str | None = None
+        self._current_link_text: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if tag in self.SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if tag == "title":
+            self._in_title = True
+        elif tag == "meta":
+            key = (attr_map.get("name") or attr_map.get("property") or "").lower().strip()
+            val = attr_map.get("content", "").strip()
+            if key and val and key not in self.meta:
+                self.meta[key] = val
+        elif tag == "a" and self._skip_depth == 0:
+            href = attr_map.get("href", "").strip()
+            if href:
+                self._current_href = href
+                self._current_link_text = []
+        elif tag in {"p", "div", "br", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "section", "article"}:
+            self.text_parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in self.SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+        if tag == "title":
+            self._in_title = False
+        elif tag == "a" and self._current_href is not None:
+            label = re.sub(r"\s+", " ", html.unescape("".join(self._current_link_text))).strip()
+            self.links.append((self._current_href, label))
+            self._current_href = None
+            self._current_link_text = []
+        elif tag in {"p", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article"}:
+            self.text_parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.title_parts.append(data)
+        if self._skip_depth == 0:
+            self.text_parts.append(data)
+            if self._current_href is not None:
+                self._current_link_text.append(data)
+
+    @property
+    def title(self) -> str:
+        return re.sub(r"\s+", " ", html.unescape("".join(self.title_parts))).strip()
+
+    @property
+    def clean_text(self) -> str:
+        raw = html.unescape("".join(self.text_parts))
+        lines = [re.sub(r"[ \t]+", " ", line).strip() for line in raw.splitlines()]
+        collapsed: list[str] = []
+        blank = False
+        for line in lines:
+            if not line:
+                if not blank and collapsed:
+                    collapsed.append("")
+                blank = True
+            else:
+                collapsed.append(line)
+                blank = False
+        return "\n".join(collapsed).strip()
+
+
+def slugify(text: str, max_len: int = 64) -> str:
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    slug = re.sub(r"-{2,}", "-", slug)
+    return (slug[:max_len].rstrip("-")) or "tool"
+
+
+def normalize_url(raw: str) -> str:
+    raw = raw.strip()
+    if not re.match(r"^https?://", raw, re.IGNORECASE):
+        raw = "https://" + raw
+    return raw
+
+
+def parse_github_repo(url: str) -> tuple[str, str] | None:
+    m = GITHUB_REPO_RE.match(url.strip())
+    if not m:
+        return None
+    owner, repo = m.group(1), m.group(2)
+    if owner.lower() in GITHUB_NON_REPO_OWNERS:
+        return None
+    return owner, repo
+
+
+def http_get(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: int = HTTP_TIMEOUT,
+) -> tuple[bytes, str, str]:
+    req_headers = {"User-Agent": USER_AGENT}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(), resp.headers.get("Content-Type", ""), resp.geturl()
+
+
+def fetch_via_jina_reader(url: str) -> str | None:
+    reader_url = f"https://r.jina.ai/{url}"
+    try:
+        data, _, _ = http_get(
+            reader_url,
+            headers={"Accept": "text/plain"},
+            timeout=READER_TIMEOUT,
+        )
+        text = data.decode("utf-8", errors="replace").strip()
+        return text if len(text) > 100 else None
+    except Exception:
+        return None
+
+
+def _github_headers(accept: str = "application/vnd.github+json") -> dict[str, str]:
+    headers = {"Accept": accept, "X-GitHub-Api-Version": "2022-11-28"}
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def fetch_github_repo_info(owner: str, repo: str, meta: ToolMetadata) -> list[tuple[str, str]]:
+    """Populate GitHub metadata and return (section_title, content) blocks."""
+    sections: list[tuple[str, str]] = []
+    api_base = f"https://api.github.com/repos/{owner}/{repo}"
+    canonical = f"https://github.com/{owner}/{repo}"
+    meta.repo_url = canonical
+
+    try:
+        raw, _, _ = http_get(api_base, headers=_github_headers())
+        info = json.loads(raw.decode("utf-8"))
+        if not meta.name:
+            meta.name = info.get("name") or f"{owner}/{repo}"
+        if not meta.description:
+            meta.description = (info.get("description") or "").strip()
+        if not meta.url:
+            meta.url = (info.get("homepage") or "").strip() or canonical
+        meta.stars = info.get("stargazers_count")
+        meta.language = info.get("language") or ""
+        lic = info.get("license") or {}
+        meta.license = lic.get("spdx_id") or lic.get("name") or ""
+        meta.topics = list(info.get("topics") or [])
+        meta.pushed_at = info.get("pushed_at") or ""
+
+        summary_lines = [
+            f"Repository: {info.get('full_name', f'{owner}/{repo}')}",
+            f"URL: {canonical}",
+            f"Homepage: {info.get('homepage') or '(none)'}",
+            f"Description: {meta.description or '(none)'}",
+            f"Stars: {meta.stars} | Forks: {info.get('forks_count')} | Open issues: {info.get('open_issues_count')}",
+            f"Language: {meta.language or '(unknown)'} | License: {meta.license or '(unknown)'}",
+            f"Topics: {', '.join(meta.topics) if meta.topics else '(none)'}",
+            f"Last push: {meta.pushed_at or '(unknown)'}",
+        ]
+        sections.append((f"GitHub Repo Metadata ({canonical})", "\n".join(summary_lines)))
+        meta.pages_staged.append(canonical)
+    except Exception as exc:
+        meta.extraction_notes.append(f"GitHub API metadata fetch failed for {owner}/{repo}: {exc}")
+
+    # Top-level directory listing
+    try:
+        raw, _, _ = http_get(f"{api_base}/contents", headers=_github_headers())
+        entries = json.loads(raw.decode("utf-8"))
+        if isinstance(entries, list):
+            names = [
+                f"{e['name']}/" if e.get("type") == "dir" else e["name"]
+                for e in entries
+                if isinstance(e, dict) and e.get("name")
+            ]
+            meta.top_level_files = names
+            sections.append(
+                (f"GitHub Top-Level Files ({canonical})", "\n".join(names))
+            )
+    except Exception:
+        pass
+
+    # README
+    try:
+        raw, _, _ = http_get(
+            f"{api_base}/readme",
+            headers=_github_headers(accept="application/vnd.github.raw+json"),
+        )
+        readme = raw.decode("utf-8", errors="replace").strip()
+        if readme:
+            sections.append((f"GitHub README ({canonical})", readme[:MAX_PAGE_CHARS]))
+    except Exception as exc:
+        meta.extraction_notes.append(f"GitHub README fetch failed for {owner}/{repo}: {exc}")
+
+    return sections
+
+
+def _try_fetch_llms_txt(base_url: str, meta: ToolMetadata) -> tuple[str, str] | None:
+    parsed = urllib.parse.urlparse(base_url)
+    llms_url = f"{parsed.scheme}://{parsed.netloc}/llms.txt"
+    try:
+        data, ctype, final_url = http_get(llms_url, timeout=10)
+        if len(data) > MAX_LLMS_TXT_BYTES:
+            return None
+        if "html" in ctype.lower() or data.lstrip()[:15].lower().startswith((b"<!doctype", b"<html")):
+            return None
+        text = data.decode("utf-8", errors="replace").strip()
+        if len(text) < 40:
+            return None
+        meta.llms_txt_url = final_url
+        meta.pages_staged.append(final_url)
+        return (f"llms.txt ({final_url})", text[:MAX_PAGE_CHARS])
+    except Exception:
+        return None
+
+
+def _pick_subpages(base_url: str, links: list[tuple[str, str]]) -> tuple[list[str], tuple[str, str] | None]:
+    base_parsed = urllib.parse.urlparse(base_url)
+    base_host = base_parsed.netloc.lower()
+    base_clean = base_url.split("#")[0].rstrip("/")
+
+    github_repo: tuple[str, str] | None = None
+    candidates_by_bucket: dict[str, list[str]] = {bucket: [] for bucket, _ in SUBPAGE_PRIORITIES}
+    seen: set[str] = {base_clean}
+
+    for href, label in links:
+        if href.startswith(("mailto:", "javascript:", "tel:", "#")):
+            continue
+        full = urllib.parse.urljoin(base_url, href).split("#")[0]
+        full_clean = full.rstrip("/")
+        if full_clean in seen:
+            continue
+        seen.add(full_clean)
+
+        parsed = urllib.parse.urlparse(full)
+        if parsed.scheme not in {"http", "https"}:
+            continue
+
+        # Spot linked GitHub repo
+        if github_repo is None:
+            gh = parse_github_repo(full)
+            if gh is not None:
+                github_repo = gh
+                continue
+
+        # Only follow same-domain or docs.<domain> links
+        host = parsed.netloc.lower()
+        root_domain = ".".join(base_host.split(".")[-2:])
+        if host != base_host and not host.endswith("." + root_domain):
+            continue
+
+        haystack = f"{parsed.path.lower()} {label.lower()} {host}"
+        for bucket, keywords in SUBPAGE_PRIORITIES:
+            if any(re.search(rf"(?:^|[/\-_\s]){re.escape(kw)}(?:$|[/\-_\s])", haystack) for kw in keywords):
+                # Prefer shallower paths (e.g. /pricing over /blog/pricing-update-2023)
+                candidates_by_bucket[bucket].append(full)
+                break
+
+    selected: list[str] = []
+    for bucket, _ in SUBPAGE_PRIORITIES:
+        bucket_urls = sorted(candidates_by_bucket[bucket], key=lambda u: (len(urllib.parse.urlparse(u).path), len(u)))
+        if bucket_urls:
+            selected.append(bucket_urls[0])
+        if len(selected) >= 3:
+            break
+
+    return selected, github_repo
+
+
+def _fetch_web_page(url: str, allow_reader_fallback: bool = True) -> tuple[str, _PageParser | None, bool, str | None]:
+    """Return (text, parser_or_none, used_reader, error_msg)."""
+    parser: _PageParser | None = None
+    text = ""
+    fetch_err: str | None = None
+
+    try:
+        data, ctype, _ = http_get(url)
+        if "html" in ctype.lower() or b"<html" in data[:1000].lower() or b"<!doctype" in data[:1000].lower():
+            parser = _PageParser()
+            parser.feed(data.decode("utf-8", errors="replace"))
+            text = parser.clean_text
+        else:
+            text = data.decode("utf-8", errors="replace").strip()
+    except Exception as exc:
+        fetch_err = str(exc)
+
+    if allow_reader_fallback and len(text) < THIN_TEXT_THRESHOLD:
+        reader_text = fetch_via_jina_reader(url)
+        if reader_text and len(reader_text) > len(text):
+            return reader_text[:MAX_PAGE_CHARS], parser, True, fetch_err
+
+    return text[:MAX_PAGE_CHARS], parser, False, fetch_err
+
+
+def stage_tool(raw_url: str) -> ToolMetadata:
+    url = normalize_url(raw_url)
+    now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    gh_repo = parse_github_repo(url)
+
+    sections: list[tuple[str, str]] = []
+
+    if gh_repo is not None:
+        owner, repo = gh_repo
+        meta = ToolMetadata(
+            source_type="github",
+            name=repo,
+            url=f"https://github.com/{owner}/{repo}",
+            repo_url=f"https://github.com/{owner}/{repo}",
+            staged_at=now,
+        )
+        sections.extend(fetch_github_repo_info(owner, repo, meta))
+
+        # Also fetch homepage if it's a separate website
+        if meta.url and parse_github_repo(meta.url) is None:
+            llms = _try_fetch_llms_txt(meta.url, meta)
+            if llms:
+                sections.append(llms)
+            home_text, _, used_reader, err = _fetch_web_page(meta.url, allow_reader_fallback=True)
+            if used_reader:
+                meta.used_reader_fallback = True
+            if home_text:
+                sections.append((f"Homepage ({meta.url})", home_text))
+                meta.pages_staged.append(meta.url)
+            elif err:
+                meta.extraction_notes.append(f"Homepage fetch failed ({meta.url}): {err}")
+    else:
+        parsed = urllib.parse.urlparse(url)
+        default_name = parsed.netloc.removeprefix("www.")
+        meta = ToolMetadata(
+            source_type="website",
+            name=default_name,
+            url=url,
+            staged_at=now,
+        )
+
+        # 1. Check /llms.txt first
+        llms = _try_fetch_llms_txt(url, meta)
+        if llms:
+            sections.append(llms)
+
+        # 2. Fetch main page (with Jina Reader fallback if JS-rendered / thin)
+        main_text, parser, used_reader, err = _fetch_web_page(url, allow_reader_fallback=True)
+        if used_reader:
+            meta.used_reader_fallback = True
+        if parser is not None:
+            og_site = parser.meta.get("og:site_name", "").strip()
+            og_title = parser.meta.get("og:title", "").strip()
+            desc = (
+                parser.meta.get("description")
+                or parser.meta.get("og:description")
+                or ""
+            ).strip()
+            if og_site:
+                meta.name = og_site
+            elif og_title:
+                meta.name = og_title.split("|")[0].split("—")[0].split(" - ")[0].strip() or default_name
+            elif parser.title:
+                meta.name = parser.title.split("|")[0].split("—")[0].split(" - ")[0].strip() or default_name
+            if desc:
+                meta.description = desc
+
+        if main_text:
+            sections.append((f"Main Page ({url})", main_text))
+            meta.pages_staged.append(url)
+        elif err:
+            meta.extraction_notes.append(f"Main page fetch failed ({url}): {err}")
+
+        # 3. Follow high-signal subpages + linked GitHub repo
+        links = parser.links if parser is not None else []
+        subpages, linked_gh = _pick_subpages(url, links)
+
+        if linked_gh is not None:
+            sections.extend(fetch_github_repo_info(linked_gh[0], linked_gh[1], meta))
+
+        for sub_url in subpages:
+            sub_text, _, sub_reader, sub_err = _fetch_web_page(sub_url, allow_reader_fallback=True)
+            if sub_reader:
+                meta.used_reader_fallback = True
+            if sub_text:
+                sections.append((f"Subpage ({sub_url})", sub_text))
+                meta.pages_staged.append(sub_url)
+            elif sub_err:
+                meta.extraction_notes.append(f"Subpage fetch skipped ({sub_url}): {sub_err}")
+
+    slug_base = meta.name or urllib.parse.urlparse(url).netloc or "tool"
+    stage_dir = TOOLS_DIR / slugify(slug_base)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    meta.staging_dir = str(stage_dir)
+
+    if sections:
+        out_txt = stage_dir / "extracted.txt"
+        formatted = [f"=== {title} ===\n\n{body}" for title, body in sections]
+        out_txt.write_text("\n\n".join(formatted) + "\n", encoding="utf-8")
+        meta.extracted_text_path = str(out_txt)
+
+    (stage_dir / "metadata.json").write_text(
+        json.dumps(asdict(meta), indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return meta
+
+
+def build_prompt(meta: ToolMetadata) -> str:
+    lines = [
+        "/skill:tool-scout Analyze this website/tool through our research context and save the Obsidian note.",
+        "",
+        "## Staged Tool Source",
+        f"- **Source type:** {meta.source_type}",
+        f"- **Name:** {meta.name}",
+        f"- **URL:** {meta.url}",
+    ]
+    if meta.repo_url and meta.repo_url != meta.url:
+        lines.append(f"- **Repository:** {meta.repo_url}")
+    if meta.description:
+        lines.append(f"- **Description:** {meta.description}")
+    if meta.license:
+        lines.append(f"- **License:** {meta.license}")
+    if meta.stars is not None:
+        lines.append(f"- **GitHub Stars:** {meta.stars}")
+    if meta.llms_txt_url:
+        lines.append(f"- **llms.txt:** {meta.llms_txt_url}")
+    lines.append(f"- **Staging folder:** `{meta.staging_dir}`")
+    lines.append(f"- **Metadata file:** `{Path(meta.staging_dir) / 'metadata.json'}`")
+    if meta.extracted_text_path:
+        lines.append(
+            f"- **Extracted text:** `{meta.extracted_text_path}` ({len(meta.pages_staged)} source(s) staged)"
+        )
+    if meta.used_reader_fallback:
+        lines.append("- **Note:** Used rendered-page reader fallback for JS-heavy page(s).")
+    if meta.extraction_notes:
+        lines.append(f"- **Notes:** {'; '.join(meta.extraction_notes)}")
+
+    lines.append("")
+    if meta.extracted_text_path:
+        lines.append(
+            "Read the staged metadata.json and extracted.txt (using offset/limit if long) first, fetch any additional targeted docs only if key details are missing, and save the analysis note to Obsidian per the injected context instructions."
+        )
+    else:
+        lines.append(
+            "No page content could be pre-extracted; inspect metadata.json and gather information from the URL/docs directly, then save the analysis note to Obsidian per the injected context instructions."
+        )
+
+    return "\n".join(lines)
+
+
+def parse_cli_args(argv: list[str]) -> tuple[str, bool, list[str]]:
+    if not argv or argv[0] in {"-h", "--help"}:
+        print(
+            "Usage:\n"
+            "  pi-tool <website-or-github-url> [-- <extra pi args>]\n"
+            "  pi-tool --prepare-only <url>\n\n"
+            "Examples:\n"
+            "  pi-tool https://github.com/probabl-ai/skore\n"
+            "  pi-tool https://julius.ai\n"
+            "  pi-tool cursor.com -- --model anthropic/claude-sonnet-4-5",
+            file=sys.stderr,
+        )
+        raise SystemExit(0 if argv else 2)
+
+    prepare_only = False
+    rest = list(argv)
+    if rest and rest[0] == "--prepare-only":
+        prepare_only = True
+        rest = rest[1:]
+
+    extra_pi_args: list[str] = []
+    if "--" in rest:
+        sep = rest.index("--")
+        extra_pi_args = rest[sep + 1 :]
+        rest = rest[:sep]
+
+    if not rest:
+        raise SystemExit("Error: missing URL.")
+
+    return rest[0].strip(), prepare_only, extra_pi_args
+
+
+def main(argv: list[str]) -> int:
+    url, prepare_only, extra_pi_args = parse_cli_args(argv)
+    TOOLS_DIR.mkdir(parents=True, exist_ok=True)
+
+    meta = stage_tool(url)
+
+    if prepare_only:
+        print(json.dumps(asdict(meta), indent=2, ensure_ascii=False))
+        return 0
+
+    prompt = build_prompt(meta)
+    short_name = (meta.name or "tool")[:60]
+    session_name = f"tool: {short_name}"
+
+    print(f"Staged tool in: {meta.staging_dir}", file=sys.stderr)
+    if meta.extracted_text_path:
+        print(
+            f"Extracted text ready: {meta.extracted_text_path} ({len(meta.pages_staged)} source(s))",
+            file=sys.stderr,
+        )
+    print(f"Launching Pi in {RESEARCH_DIR}...", file=sys.stderr)
+
+    os.chdir(RESEARCH_DIR)
+    cmd = ["pi", "-n", session_name, *extra_pi_args, prompt]
+    os.execvp("pi", cmd)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

@@ -1,12 +1,14 @@
-# pi-paper
+# pi-research
 
-CLI wrapper and Pi extension for summarizing academic and technical papers with Pi's `paper-summarizer` skill, custom research context, Zotero integration, and Obsidian living notes.
+CLI launchers, Pi skill, and Pi extension for analyzing **academic papers** (`paper-summarizer`) and **websites / tools / competitors** (`tool-scout`) through a single shared research context, with Zotero staging, JS-safe web fetching, and Obsidian living notes.
 
 ## Contents
 
 - `bin/pi-paper` — Stages a paper from a Zotero title (or `zotero://` URI), local PDF, or URL (arXiv, OpenReview, direct PDF, or web page) into `/Users/rcap/research/papers/<slug>/`, extracts page-numbered text via PyMuPDF, and launches an interactive Pi session in `/Users/rcap/research`.
-- `extensions/paper-context.ts` — Pi extension that injects `/Users/rcap/research/context.md` and the current Pi session resume metadata (`pi --session "..."`) whenever `paper-summarizer` is invoked (either via `/skill:paper-summarizer` or when the model reads `paper-summarizer/SKILL.md`), with zero token overhead in non-paper sessions.
-- `install.sh` — Symlinks `bin/pi-paper` into `~/bin/` and `extensions/paper-context.ts` into `~/.pi/agent/extensions/`.
+- `bin/pi-tool` — Stages a website, product, or GitHub repo into `/Users/rcap/research/tools/<slug>/` (checking `/llms.txt`, GitHub API metadata/README, key subpages like `/pricing` & `/docs`, and `r.jina.ai` fallback for JS-rendered pages), and launches Pi with `/skill:tool-scout`.
+- `skills/tool-scout/SKILL.md` — Pi skill for evaluating websites, OSS tools, GitHub repos, and competitors with a Claims vs. Evidence table and strategic lens.
+- `extensions/research-context.ts` — Pi extension that watches `paper-summarizer` and `tool-scout`, injecting `/Users/rcap/research/context.md` and the current Pi session resume metadata (`pi --session "..."`) with zero token overhead in non-research sessions.
+- `install.sh` — Symlinks the CLIs, extension, and skill into `~/bin/` and `~/.pi/agent/`.
 
 ## Install
 
@@ -18,26 +20,27 @@ Then run `/reload` inside Pi (or restart Pi).
 
 ## Usage
 
+### Papers
+
 ```bash
-# By Zotero title (or zotero://select/library/items/<KEY>)
 pi-paper "Weights & Caches"
-
-# By URL or bare arXiv ID
 pi-paper https://arxiv.org/abs/2401.12345
-pi-paper 2401.12345
-
-# By local PDF
 pi-paper ~/Downloads/paper.pdf
-
-# Pass extra flags to Pi after --
 pi-paper "Weights & Caches" -- --model anthropic/claude-sonnet-4-5
-
-# Stage files only without launching Pi
 pi-paper --prepare-only "Weights & Caches"
+```
+
+### Websites, Tools & Competitors
+
+```bash
+pi-tool https://github.com/probabl-ai/skore
+pi-tool https://julius.ai
+pi-tool cursor.com -- --model anthropic/claude-sonnet-4-5
+pi-tool --prepare-only https://github.com/probabl-ai/skore
 ```
 
 ## Configuration (optional environment variables)
 
-- `PI_RESEARCH_DIR` — Research directory where Pi launches and papers are staged (default: `/Users/rcap/research`)
-- `PI_PAPER_CONTEXT_PATH` — Context file injected by `paper-context.ts` (default: `/Users/rcap/research/context.md`)
+- `PI_RESEARCH_DIR` — Research directory where Pi launches and sources are staged (default: `/Users/rcap/research`)
+- `PI_RESEARCH_CONTEXT_PATH` — Context file injected by `research-context.ts` (default: `/Users/rcap/research/context.md`)
 - `ZOTERO_DATA_DIR` — Zotero data directory (default: `~/Zotero`)
