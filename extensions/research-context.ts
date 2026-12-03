@@ -8,6 +8,7 @@ import {
 
 const DEFAULT_CONTEXT_PATH = "/Users/rcap/research/context.md";
 const WATCHED_SKILLS = ["paper-summarizer", "tool-scout"] as const;
+const OUTPUT_SECTION_RE = /^##\s+Output Locations?\b/m;
 
 function getContextPath(): string {
 	return (
@@ -15,6 +16,21 @@ function getContextPath(): string {
 		process.env.PI_PAPER_CONTEXT_PATH ||
 		DEFAULT_CONTEXT_PATH
 	);
+}
+
+function isPlainMode(pi: ExtensionAPI): boolean {
+	const flagValue = pi.getFlag?.("no-research-context");
+	return (
+		flagValue === true ||
+		process.env.PI_RESEARCH_NO_CONTEXT === "1" ||
+		process.env.PI_RESEARCH_NO_CONTEXT?.toLowerCase() === "true"
+	);
+}
+
+function extractOutputSection(contextText: string): string {
+	const match = OUTPUT_SECTION_RE.exec(contextText);
+	if (!match) return "";
+	return contextText.slice(match.index).trim();
 }
 
 function matchWatchedSkillPath(rawPath: unknown): string | null {
@@ -79,8 +95,26 @@ function formatContextBlock(
 	contextText: string,
 	ctx: ExtensionContext,
 	skillName: string,
+	plain: boolean,
 ): string {
 	const contextPath = getContextPath();
+	if (plain) {
+		const outputRules = extractOutputSection(contextText);
+		const parts = [
+			`<!-- Plain summary mode enabled for ${skillName} (product/research lens omitted) -->`,
+			"## Summary Mode: Plain (General / Standalone)",
+			"Summarize and evaluate this source objectively on its own merits. Do NOT compare it against a specific internal product, harness, benchmark, or library stack. Keep Practical Implications general for practitioners, and omit product-specific positioning/relevance framing.",
+		];
+		if (outputRules) {
+			parts.push(outputRules);
+		}
+		parts.push(formatSessionMetadata(ctx));
+		parts.push(
+			"Follow the output location, Obsidian formatting, session-linking, and living-note update instructions above, while keeping the analysis itself general and standalone.",
+		);
+		return parts.join("\n\n");
+	}
+
 	return [
 		`<!-- Research context loaded from ${contextPath} for ${skillName} -->`,
 		contextText,
@@ -90,6 +124,13 @@ function formatContextBlock(
 }
 
 export default function researchContextExtension(pi: ExtensionAPI) {
+	pi.registerFlag("no-research-context", {
+		description:
+			"Skip the product/research lens for paper-summarizer and tool-scout (keep Obsidian output & session links)",
+		type: "boolean",
+		default: false,
+	});
+
 	let pendingSkillCommand: string | null = null;
 
 	pi.on("session_start", async () => {
@@ -122,14 +163,20 @@ export default function researchContextExtension(pi: ExtensionAPI) {
 			return;
 		}
 
+		const plain = isPlainMode(pi);
 		if (ctx.hasUI) {
-			ctx.ui.notify(`Loaded research context for ${skillName}`, "info");
+			ctx.ui.notify(
+				plain
+					? `Loaded Obsidian/session rules (plain mode) for ${skillName}`
+					: `Loaded research context for ${skillName}`,
+				"info",
+			);
 		}
 
 		return {
 			message: {
 				customType: "research-context",
-				content: formatContextBlock(contextText, ctx, skillName),
+				content: formatContextBlock(contextText, ctx, skillName, plain),
 				display: false,
 			},
 		};
@@ -152,8 +199,14 @@ export default function researchContextExtension(pi: ExtensionAPI) {
 			return;
 		}
 
+		const plain = isPlainMode(pi);
 		if (ctx.hasUI) {
-			ctx.ui.notify(`Loaded research context for ${skillName}`, "info");
+			ctx.ui.notify(
+				plain
+					? `Loaded Obsidian/session rules (plain mode) for ${skillName}`
+					: `Loaded research context for ${skillName}`,
+				"info",
+			);
 		}
 
 		return {
@@ -161,7 +214,7 @@ export default function researchContextExtension(pi: ExtensionAPI) {
 				...event.content,
 				{
 					type: "text",
-					text: `\n\n---\n\n${formatContextBlock(contextText, ctx, skillName)}`,
+					text: `\n\n---\n\n${formatContextBlock(contextText, ctx, skillName, plain)}`,
 				},
 			],
 		};

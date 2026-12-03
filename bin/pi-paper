@@ -729,9 +729,14 @@ def stage_zotero(query: str) -> PaperMetadata:
     return meta
 
 
-def build_prompt(meta: PaperMetadata) -> str:
+def build_prompt(meta: PaperMetadata, *, plain: bool = False) -> str:
+    opener = (
+        "/skill:paper-summarizer Summarize this paper objectively (plain mode, no product lens) and save the Obsidian note."
+        if plain
+        else "/skill:paper-summarizer Summarize this paper and save the Obsidian note."
+    )
     lines = [
-        "/skill:paper-summarizer Summarize this paper and save the Obsidian note.",
+        opener,
         "",
         "## Staged Paper Source",
         f"- **Source type:** {meta.source_type}",
@@ -773,14 +778,19 @@ def build_prompt(meta: PaperMetadata) -> str:
     return "\n".join(lines)
 
 
-def parse_cli_args(argv: list[str]) -> tuple[str, bool, list[str]]:
+def parse_cli_args(argv: list[str]) -> tuple[str, bool, bool, list[str]]:
     if not argv or argv[0] in {"-h", "--help"}:
         print(
             "Usage:\n"
-            "  pi-paper <url | local.pdf | zotero title | zotero://...> [-- <extra pi args>]\n"
+            "  pi-paper [--plain] <url | local.pdf | zotero title | zotero://...> [-- <extra pi args>]\n"
             "  pi-paper --prepare-only <input>\n\n"
+            "Options:\n"
+            "  --plain, --no-context  Summarize objectively without product/harness/benchmarking lens\n"
+            "                         (still saves to Obsidian with Zotero & session links)\n"
+            "  --prepare-only         Stage files and print metadata JSON without launching Pi\n\n"
             "Examples:\n"
             '  pi-paper "Weights & Caches"\n'
+            '  pi-paper --plain "Weights & Caches"\n'
             "  pi-paper https://arxiv.org/abs/2401.12345\n"
             "  pi-paper ~/Downloads/paper.pdf\n"
             '  pi-paper "Weights & Caches" -- --model anthropic/claude-sonnet-4-5',
@@ -789,10 +799,8 @@ def parse_cli_args(argv: list[str]) -> tuple[str, bool, list[str]]:
         raise SystemExit(0 if argv else 2)
 
     prepare_only = False
+    plain = False
     rest = list(argv)
-    if rest and rest[0] == "--prepare-only":
-        prepare_only = True
-        rest = rest[1:]
 
     extra_pi_args: list[str] = []
     if "--" in rest:
@@ -800,15 +808,22 @@ def parse_cli_args(argv: list[str]) -> tuple[str, bool, list[str]]:
         extra_pi_args = rest[sep + 1 :]
         rest = rest[:sep]
 
+    while rest and rest[0] in {"--prepare-only", "--plain", "--no-context"}:
+        flag = rest.pop(0)
+        if flag == "--prepare-only":
+            prepare_only = True
+        else:
+            plain = True
+
     if not rest:
         raise SystemExit("Error: missing paper URL, PDF path, or Zotero title.")
 
     target = " ".join(rest).strip()
-    return target, prepare_only, extra_pi_args
+    return target, prepare_only, plain, extra_pi_args
 
 
 def main(argv: list[str]) -> int:
-    target, prepare_only, extra_pi_args = parse_cli_args(argv)
+    target, prepare_only, plain, extra_pi_args = parse_cli_args(argv)
     PAPERS_DIR.mkdir(parents=True, exist_ok=True)
 
     candidate_path = Path(target).expanduser()
@@ -825,7 +840,7 @@ def main(argv: list[str]) -> int:
         print(json.dumps(asdict(meta), indent=2, ensure_ascii=False))
         return 0
 
-    prompt = build_prompt(meta)
+    prompt = build_prompt(meta, plain=plain)
     short_title = (meta.title or "paper")[:60]
     session_name = f"paper: {short_title}"
 
@@ -833,10 +848,16 @@ def main(argv: list[str]) -> int:
     if meta.extracted_text_path:
         pages = f" ({meta.page_count} pages)" if meta.page_count else ""
         print(f"Extracted text ready: {meta.extracted_text_path}{pages}", file=sys.stderr)
-    print(f"Launching Pi in {RESEARCH_DIR}...", file=sys.stderr)
+    mode_note = " (plain mode)" if plain else ""
+    print(f"Launching Pi in {RESEARCH_DIR}{mode_note}...", file=sys.stderr)
 
     os.chdir(RESEARCH_DIR)
-    cmd = ["pi", "-n", session_name, *extra_pi_args, prompt]
+    pi_flags = list(extra_pi_args)
+    if plain:
+        os.environ["PI_RESEARCH_NO_CONTEXT"] = "1"
+        if "--no-research-context" not in pi_flags:
+            pi_flags.append("--no-research-context")
+    cmd = ["pi", "-n", session_name, *pi_flags, prompt]
     os.execvp("pi", cmd)
     return 0
 

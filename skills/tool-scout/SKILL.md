@@ -26,6 +26,8 @@ Before drawing conclusions, distinguish:
 
 Apply the injected research context (goals, stack, active priorities, relevance rubric, and lenses) to assess how this tool/product relates to our work—specifically across harness/skills/HITL UX, benchmarking (including whether to benchmark *against* it), cheap-models+skills vs. frontier models, library ecosystem fit, and competitive overlap.
 
+If running in **plain mode** (no product/research context injected), evaluate the tool/website objectively on its own merits, keep **Practical Implications** general for practitioners, and skip product-specific comparison bullets.
+
 ### Step 4 — Save & Maintain the Obsidian Note
 
 Save the analysis as a Markdown note in `/Users/rcap/Documents/obsidian/Atlas/Notes/Sources/Tools/<Tool Name>.md` (unless the injected context specifies another location), and keep it updated in place after follow-up discussion per the living-note instructions.

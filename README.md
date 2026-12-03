@@ -24,6 +24,7 @@ Then run `/reload` inside Pi (or restart Pi).
 
 ```bash
 pi-paper "Weights & Caches"
+pi-paper --plain "Weights & Caches"   # objective summary without product/benchmark lens
 pi-paper https://arxiv.org/abs/2401.12345
 pi-paper ~/Downloads/paper.pdf
 pi-paper "Weights & Caches" -- --model anthropic/claude-sonnet-4-5
@@ -34,10 +35,15 @@ pi-paper --prepare-only "Weights & Caches"
 
 ```bash
 pi-tool https://github.com/probabl-ai/skore
+pi-tool --plain https://julius.ai     # objective summary without product/benchmark lens
 pi-tool https://julius.ai
 pi-tool cursor.com -- --model anthropic/claude-sonnet-4-5
 pi-tool --prepare-only https://github.com/probabl-ai/skore
 ```
+
+### Plain mode inside Pi
+
+When launching Pi directly, pass `--no-research-context` (or `PI_RESEARCH_NO_CONTEXT=1`) to skip the product/harness/benchmark lens while still saving Obsidian notes with Zotero and session resume links.
 
 ## Configuration (optional environment variables)
 
